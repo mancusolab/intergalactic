@@ -432,7 +432,7 @@ def test_subset_keeps_haplotype_pairs_and_batched_transpose():
     gram = selected @ selected.T
     pairing = np.array([[1, 1, 0, 0], [0, 0, 1, 1]])
     np.testing.assert_allclose(additive.matmat(np.eye(2)), pairing @ gram @ pairing.T)
-    np.testing.assert_allclose(interaction.matmat(np.eye(2)), pairing @ (gram**2) @ pairing.T)
+    np.testing.assert_allclose(interaction.matmat(np.eye(2)), pairing @ ((gram**2 - gram) / 2) @ pairing.T)
     assert widths == [4]
 
 
@@ -519,9 +519,13 @@ def test_scan_chunk_uses_retained_cohort_and_writes_inference(tmp_path, monkeypa
     assert result["n_individuals"] == 9
     assert result["n_monomorphic_excluded"] == 1
     assert result["method"] == "AI-REML"
+    assert result["kernel_scaling"]["interaction_mode"] == "unordered_offdiag"
     assert result["tests"]["interaction"]["alternative_fit"]["success"]
     assert cli.main([*args, "--skip-existing"]) == 0
     assert pl.read_csv(dest / "summary.tsv", separator="\t")["status"].to_list() == ["skipped"]
+    result["kernel_scaling"]["interaction_mode"] = "ordered_self"
+    (dest / "second.json").write_text(json.dumps(result))
+    assert cli.main([*args, "--skip-existing"]) == 1
 
 
 @pytest.mark.parametrize("mismatch", [False, True])
@@ -552,3 +556,32 @@ def test_multi_block_window_preserves_cross_block_pairs_and_checks_ids(tmp_path,
         selection.linear_arg, interaction_mode="unordered_offdiag", normalization=False
     )
     np.testing.assert_allclose(interaction.to_dense(), [[1.0, 0.0], [0.0, 0.0]])
+
+
+@pytest.mark.parametrize("extra", [[], ["--no-standardize"]])
+def test_fit_requires_two_polymorphic_variants_after_subsetting(tmp_path, monkeypatch, extra):
+    h = np.array([[1, 0], [0, 0], [0, 0], [0, 0], [1, 1], [1, 0]], dtype=float)
+    selection = cli.LinearArgSelection(_DenseLinearArg(h, ["a", "b", "c"]), None, None)
+    monkeypatch.setattr(cli, "load_linear_arg_selection", lambda *args, **kwargs: selection)
+    path = tmp_path / "y.tsv"
+    path.write_text("IID\ty\na\t0.1\nb\t0.3\n")
+    output = tmp_path / "fit.json"
+    assert (
+        cli.main(
+            [
+                "fit",
+                "test.h5",
+                "--phenotype",
+                str(path),
+                "--phenotype-column",
+                "y",
+                "--allow-sample-subset",
+                "--output",
+                str(output),
+                *extra,
+            ]
+        )
+        == 1
+    )
+    assert not output.exists()
+    assert "at least two polymorphic variants" in Path(f"{output}.log").read_text()

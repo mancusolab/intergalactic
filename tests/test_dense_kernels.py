@@ -10,7 +10,6 @@ from intergalactic import (
     build_regional_kernels,
     DiagonalNormalizer,
     DiploidHaplotypeMap,
-    InteractionMode,
     SameHaplotypeInteractionKernel,
     TraceNormalizer,
     VarianceComponentKernel,
@@ -38,16 +37,11 @@ def _pairing_matrix(n_individuals: int) -> np.ndarray:
     return pairing
 
 
-def _ordered_same_haplotype_kernel(haplotypes: np.ndarray) -> np.ndarray:
-    pairing = _pairing_matrix(haplotypes.shape[0] // 2)
-    haplotype_gram = haplotypes @ haplotypes.T
-    return pairing @ (haplotype_gram * haplotype_gram) @ pairing.T
-
-
 def _offdiag_same_haplotype_kernel(haplotypes: np.ndarray) -> np.ndarray:
     pairing = _pairing_matrix(haplotypes.shape[0] // 2)
-    haplotype_gram = haplotypes @ haplotypes.T
-    return pairing @ (0.5 * (haplotype_gram * haplotype_gram - haplotype_gram)) @ pairing.T
+    i, j = np.triu_indices(haplotypes.shape[1], k=1)
+    features = pairing @ (haplotypes[:, i] * haplotypes[:, j])
+    return features @ features.T
 
 
 def test_diploid_haplotype_map_uses_adjacent_maternal_paternal_ordering():
@@ -75,26 +69,18 @@ def test_additive_haplotype_kernel_matches_dense_construction():
     assert kernel.as_linear_operator().shape == (3, 3)
 
 
-@pytest.mark.parametrize(
-    ("mode", "dense_builder"),
-    [
-        (InteractionMode.ORDERED_SELF, _ordered_same_haplotype_kernel),
-        (InteractionMode.UNORDERED_OFFDIAG, _offdiag_same_haplotype_kernel),
-    ],
-)
-def test_same_haplotype_interaction_kernel_matches_dense_construction(mode, dense_builder):
+def test_same_haplotype_interaction_kernel_matches_dense_construction():
     haplotypes = _haplotypes()
     diploid_map = DiploidHaplotypeMap.from_haplotypes(haplotypes.shape[0])
     kernel = SameHaplotypeInteractionKernel(
         aslinearoperator(haplotypes),
         diploid_map,
-        interaction_mode=mode,
         normalization=None,
     )
 
     vector = np.array([1.5, -0.5, 0.75])
     matrix = np.column_stack([vector, np.array([-1.0, 2.0, 0.25])])
-    expected = dense_builder(haplotypes)
+    expected = _offdiag_same_haplotype_kernel(haplotypes)
 
     np.testing.assert_allclose(kernel.matvec(vector), expected @ vector)
     np.testing.assert_allclose(kernel.matmat(matrix), expected @ matrix)
@@ -102,9 +88,11 @@ def test_same_haplotype_interaction_kernel_matches_dense_construction(mode, dens
 
 def test_same_haplotype_interaction_kernel_differs_from_genotype_gxg():
     haplotypes = _haplotypes()
-    same_haplotype = _ordered_same_haplotype_kernel(haplotypes)
+    same_haplotype = _offdiag_same_haplotype_kernel(haplotypes)
     genotypes = _pairing_matrix(3) @ haplotypes
-    genotype_gxg = (genotypes @ genotypes.T) ** 2
+    i, j = np.triu_indices(genotypes.shape[1], 1)
+    features = genotypes[:, i] * genotypes[:, j]
+    genotype_gxg = features @ features.T
 
     assert not np.allclose(same_haplotype, genotype_gxg)
 
@@ -117,11 +105,10 @@ def test_block_local_kernel_equals_sum_of_dense_block_kernels():
         aslinearoperator(haplotypes),
         diploid_map,
         blocks=blocks,
-        interaction_mode=InteractionMode.ORDERED_SELF,
         normalization=None,
     )
 
-    expected = sum(_ordered_same_haplotype_kernel(haplotypes[:, block]) for block in blocks)
+    expected = sum(_offdiag_same_haplotype_kernel(haplotypes[:, block]) for block in blocks)
     vector = np.array([0.5, 1.25, -2.0])
 
     np.testing.assert_allclose(kernel.matvec(vector), expected @ vector)
@@ -135,17 +122,15 @@ def test_trace_and_diagonal_normalization_match_dense_reference():
     trace_kernel = SameHaplotypeInteractionKernel(
         aslinearoperator(haplotypes),
         diploid_map,
-        interaction_mode=InteractionMode.ORDERED_SELF,
         normalization=TraceNormalizer(),
     )
-    dense = _ordered_same_haplotype_kernel(haplotypes)
+    dense = _offdiag_same_haplotype_kernel(haplotypes)
     expected_trace = dense / (np.trace(dense) / dense.shape[0])
     np.testing.assert_allclose(trace_kernel.matvec(vector), expected_trace @ vector)
 
     diagonal_kernel = SameHaplotypeInteractionKernel(
         aslinearoperator(haplotypes),
         diploid_map,
-        interaction_mode=InteractionMode.ORDERED_SELF,
         normalization=DiagonalNormalizer(),
     )
     scale = np.sqrt(np.diag(dense))
@@ -179,19 +164,15 @@ def test_unnormalized_kernels_preserve_float32_dtype():
 
 
 @pytest.mark.parametrize("center", [False, True])
-@pytest.mark.parametrize("mode", list(InteractionMode))
 @pytest.mark.parametrize("normalize", [False, True])
-def test_regional_kernels_match_explicit_pair_features(center, mode, normalize):
+def test_regional_kernels_match_explicit_pair_features(center, normalize):
     h = _haplotypes().astype(np.int8)
-    additive, interaction = build_regional_kernels(h, center=center, interaction_mode=mode, normalization=normalize)
+    additive, interaction = build_regional_kernels(h, center=center, normalization=normalize)
     z = h.astype(float)
     if center:
         z -= z.mean(axis=0)
-    if mode == InteractionMode.ORDERED_SELF:
-        pairs = (z[:, :, None] * z[:, None, :]).reshape(len(z), -1)
-    else:
-        i, j = np.triu_indices(z.shape[1], 1)
-        pairs = z[:, i] * z[:, j]
+    i, j = np.triu_indices(z.shape[1], 1)
+    pairs = z[:, i] * z[:, j]
     for kernel, features in [(additive, z), (interaction, pairs)]:
         diploid = _pairing_matrix(3) @ features
         expected = diploid @ diploid.T
@@ -201,7 +182,7 @@ def test_regional_kernels_match_explicit_pair_features(center, mode, normalize):
 
 
 def test_regional_kernels_share_batched_graph_products_and_cache_results():
-    h = np.ones((130, 500), dtype=np.int8)
+    h = np.tile([[0], [1]], (65, 500)).astype(np.int8)
     calls = []
 
     def product(matrix, values):
@@ -226,10 +207,9 @@ def test_regional_kernels_share_batched_graph_products_and_cache_results():
     assert not calls
 
 
-@pytest.mark.parametrize("mode", list(InteractionMode))
 @pytest.mark.parametrize("center", [False, True])
 @pytest.mark.parametrize("normalization", [None, True, DiagonalNormalizer()])
-def test_batched_interaction_matches_explicit_pair_features(mode, center, normalization):
+def test_batched_interaction_matches_explicit_pair_features(center, normalization):
     from intergalactic.operators import _CallableLinearOperator
 
     rng = np.random.default_rng(123)
@@ -261,12 +241,7 @@ def test_batched_interaction_matches_explicit_pair_features(mode, center, normal
         block = haplotypes[:, indices]
         if center:
             block = block - block.mean(axis=0)
-        pairs = [
-            (a, b)
-            for a in range(block.shape[1])
-            for b in range(block.shape[1])
-            if mode is InteractionMode.ORDERED_SELF or a < b
-        ]
+        pairs = [(a, b) for a in range(block.shape[1]) for b in range(block.shape[1]) if a < b]
         features = np.column_stack([block[:, a] * block[:, b] for a, b in pairs])
         features = pairing @ features
         expected += features @ features.T
@@ -278,7 +253,6 @@ def test_batched_interaction_matches_explicit_pair_features(mode, center, normal
         operator,
         DiploidHaplotypeMap(5),
         blocks=blocks,
-        interaction_mode=mode,
         center=center,
         normalization=normalization,
         batch_size=2,
@@ -315,17 +289,16 @@ def test_additive_normalization_uses_bounded_operator_batches(center):
     np.testing.assert_allclose(kernel.matvec(np.arange(5.0)), expected @ np.arange(5.0), atol=1e-12)
 
 
-@pytest.mark.parametrize("mode", list(InteractionMode))
-def test_dense_kernel_utility_matches_explicit_centered_features(mode):
+def test_dense_kernel_utility_matches_explicit_centered_features():
     from intergalactic.kernels import same_haplotype_apply
 
     h = _haplotypes()
     h -= h.mean(axis=0)
-    pairs = [(a, b) for a in range(4) for b in range(4) if mode is InteractionMode.ORDERED_SELF or a < b]
+    pairs = [(a, b) for a in range(4) for b in range(4) if a < b]
     features = np.column_stack([h[:, a] * h[:, b] for a, b in pairs])
     weights = np.random.default_rng(42).normal(size=(6, 2))
     np.testing.assert_allclose(
-        same_haplotype_apply(h, weights, interaction_mode=mode),
+        same_haplotype_apply(h, weights),
         features @ features.T @ weights,
         atol=1e-12,
     )
@@ -338,42 +311,67 @@ def test_invalid_kernel_batch_size_is_rejected(kernel_type, batch_size):
         kernel_type(aslinearoperator(_haplotypes()), DiploidHaplotypeMap(3), batch_size=batch_size)
 
 
-@pytest.mark.parametrize("center", [False, True])
-def test_integer_haplotypes_and_repeated_variant_indices(center):
-    h = _haplotypes().astype(np.int8)
-    indices = np.array([2, 0, 2, 3])
-    kernel = SameHaplotypeInteractionKernel(
-        aslinearoperator(h),
-        DiploidHaplotypeMap(3),
-        variant_indices=indices,
-        normalization=None,
-        center=center,
-        batch_size=2,
-    )
-    selected = h[:, indices].astype(float)
-    if center:
-        selected -= selected.mean(axis=0)
-    expected = _ordered_same_haplotype_kernel(selected)
-    np.testing.assert_allclose(kernel.matmat(np.eye(3)), expected, atol=1e-6)
+def test_repeated_variant_indices_cannot_create_self_pairs():
+    with pytest.raises(ValueError, match="repeated variant indices"):
+        SameHaplotypeInteractionKernel(_haplotypes(), DiploidHaplotypeMap(3), variant_indices=[2, 0, 2, 3])
 
 
-@pytest.mark.parametrize("mode", list(InteractionMode))
-def test_standardized_shared_kernels_match_explicit_dosage_and_centered_pairs(mode):
+def test_standardized_shared_kernels_match_explicit_dosage_and_centered_pairs():
     from intergalactic import StandardizedHaplotypeOperator
 
     h = _haplotypes()
     graph = StandardizedHaplotypeOperator(aslinearoperator(np.c_[h, np.ones(6), np.zeros(6)]))
     assert graph.n_monomorphic == 2
-    a, b = build_regional_kernels(graph, interaction_mode=mode, batch_size=2)
+    a, b = build_regional_kernels(graph, batch_size=2)
     p = h.mean(axis=0)
     z = (h - p) / np.sqrt(p * (1 - p))
     c = _pairing_matrix(3)
     dosage = (c @ h - 2 * p) / np.sqrt(2 * p * (1 - p))
     expected_a = dosage @ dosage.T / h.shape[1]
-    pairs = [(i, j) for i in range(4) for j in range(4) if mode == InteractionMode.ORDERED_SELF or i < j]
+    pairs = [(i, j) for i in range(4) for j in range(4) if i < j]
     phi = c @ np.column_stack([z[:, i] * z[:, j] for i, j in pairs])
     phi -= phi.mean(axis=0)
     expected_b = phi @ phi.T
     expected_b /= np.trace(expected_b) / 3
     np.testing.assert_allclose(a.to_dense(), expected_a, atol=1e-12)
     np.testing.assert_allclose(b.to_dense(), expected_b, atol=1e-12)
+
+
+@pytest.mark.parametrize("standardize", [True, False])
+def test_no_distinct_polymorphic_pair_rejected_even_without_normalization(standardize):
+    from intergalactic import StandardizedHaplotypeOperator
+
+    h = np.zeros((10, 3))
+    h[:, 0] = 1
+    h[0, 1] = 1
+    graph = aslinearoperator(h)
+    if standardize:
+        graph = StandardizedHaplotypeOperator(graph)
+    with pytest.raises(ValueError, match="at least two polymorphic variants"):
+        build_regional_kernels(graph, normalization=False)
+
+
+def test_self_pairs_cannot_be_requested():
+    with pytest.raises(ValueError, match="interaction_mode"):
+        build_regional_kernels(_haplotypes(), interaction_mode="ordered_self")
+
+
+def test_distinct_pair_requires_both_variants_on_one_haplotype():
+    h = np.array([[1.0, 1.0], [0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
+    _, interaction = build_regional_kernels(h, normalization=False)
+    np.testing.assert_array_equal(interaction.to_dense(), [[1.0, 0.0], [0.0, 0.0]])
+
+
+def test_standardized_self_pair_correction_with_singleton_alleles():
+    from intergalactic import StandardizedHaplotypeOperator
+
+    h = np.random.default_rng(5).integers(0, 2, size=(60, 17)).astype(float)
+    h[:, :2] = [0, 1]
+    h[0, 0], h[1, 1] = 1, 0
+    z = (h - h.mean(axis=0)) / h.std(axis=0)
+    i, j = np.triu_indices(h.shape[1], 1)
+    pairs = (z[:, i] * z[:, j]).reshape(30, 2, -1).sum(axis=1)
+    pairs -= pairs.mean(axis=0)
+    graph = StandardizedHaplotypeOperator(aslinearoperator(h))
+    _, kernel = build_regional_kernels(graph, normalization=False, batch_size=7)
+    np.testing.assert_allclose(kernel.to_dense(), pairs @ pairs.T, rtol=1e-11, atol=1e-10)

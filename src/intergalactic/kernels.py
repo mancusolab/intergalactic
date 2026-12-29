@@ -13,7 +13,6 @@ import numpy.typing as npt
 class InteractionMode(StrEnum):
     """Supported same-haplotype interaction feature conventions."""
 
-    ORDERED_SELF = "ordered_self"
     UNORDERED_OFFDIAG = "unordered_offdiag"
 
 
@@ -124,25 +123,6 @@ def adjacent_individual_from_haplotype(values: npt.ArrayLike, *, n_individuals: 
     return collapsed.ravel() if was_vector else collapsed
 
 
-def ordered_same_haplotype_apply(
-    haplotypes: npt.NDArray[np.floating],
-    haplotype_weights: npt.NDArray[np.floating],
-) -> npt.NDArray[np.floating]:
-    """Apply $\\Phi(H)\\Phi(H)^T$ without materializing $\\Phi(H)$.
-
-    **Arguments:**
-
-    - `haplotypes`: Materialized local haplotype block $H_b$ with shape `(2n, p_b)`.
-    - `haplotype_weights`: Haplotype-level weights with shape `(2n, k)`.
-
-    **Returns:**
-
-    - Haplotype-level products with shape `(2n, k)`.
-    """
-    gram = haplotypes @ haplotypes.T
-    return np.square(gram) @ haplotype_weights
-
-
 def offdiag_same_haplotype_apply(
     haplotypes: npt.NDArray[np.floating],
     haplotype_weights: npt.NDArray[np.floating],
@@ -162,6 +142,9 @@ def offdiag_same_haplotype_apply(
 
     - Haplotype-level products with shape `(2n, k)`.
     """
+    if haplotypes.shape[1] < 2:
+        return np.zeros_like(haplotype_weights, dtype=np.result_type(haplotype_weights, np.float64))
+    haplotypes = np.asarray(haplotypes, dtype=np.result_type(haplotypes, np.float32))
     gram = haplotypes @ haplotypes.T
     squared = np.square(haplotypes)
     return (0.5 * (np.square(gram) - squared @ squared.T)) @ haplotype_weights
@@ -171,21 +154,8 @@ def same_haplotype_apply(
     haplotypes: npt.NDArray[np.floating],
     haplotype_weights: npt.NDArray[np.floating],
     *,
-    interaction_mode: InteractionMode | str,
+    interaction_mode: InteractionMode | str = InteractionMode.UNORDERED_OFFDIAG,
 ) -> npt.NDArray[np.floating]:
-    """Apply a same-haplotype interaction kernel for one materialized window.
-
-    **Arguments:**
-
-    - `haplotypes`: Materialized local haplotype block.
-    - `haplotype_weights`: Haplotype-level weights.
-    - `interaction_mode`: Ordered/self or unordered/off-diagonal interaction convention.
-
-    **Returns:**
-
-    - Haplotype-level products.
-    """
-    mode = normalize_interaction_mode(interaction_mode)
-    if mode is InteractionMode.ORDERED_SELF:
-        return ordered_same_haplotype_apply(haplotypes, haplotype_weights)
+    """Apply the kernel of within-haplotype products for distinct variants i < j."""
+    normalize_interaction_mode(interaction_mode)
     return offdiag_same_haplotype_apply(haplotypes, haplotype_weights)

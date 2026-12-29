@@ -14,13 +14,9 @@ The same-haplotype cis-regulatory interaction kernel is:
 K_H = C Phi(H) Phi(H)^T C^T
 ```
 
-where `Phi(h) = h ⊗ h` is applied row-wise to haplotypes. For ordered pairs including self-interactions:
-
-```text
-Phi(h_i)^T Phi(h_j) = (h_i^T h_j)^2
-```
-
-For unordered off-diagonal interactions, remove the self-pair features:
+Each row of `Phi(H)` contains the products `h_i h_j` for `i < j`. With
+`m` retained variants this gives `m(m-1)/2` features per haplotype. The
+factor of one half removes the duplicate ordering after subtracting self-pairs.
 
 ```text
 S = H ⊙ H
@@ -33,12 +29,12 @@ The exact backend constructs columns of the haplotype Gram matrix in batches:
 
 ```text
 G[:, B] = H (H^T E_B)
-K_H = C (G ⊙ G) C^T
+K_H = 0.5 C (G ⊙ G - S S^T) C^T
 ```
 
 `E_B` selects a small batch of haplotype basis vectors. For centered haplotypes, centering projections are applied before and after the operator products. Variant masks restrict each regulatory block. Construction batches do not partition the interaction model: all cross-variant pairs within a block are retained. Block-local kernels sum the resulting individual kernels.
 
-The individual kernel is cached once and reused throughout likelihood evaluation. There is no variant-square identity, weighted co-carriage matrix, full haplotype matrix, or pair-feature matrix. With `m = 2n` haplotypes, `p` variants, and batch size `b`, construction arrays scale as `O(m² + pb + mb)` plus the LinearARG operator's own workspace. The cached interaction matrix is `O(n²)`. The unordered mode constructs the squared-feature correction using batches of variant columns.
+The individual kernel is cached once and reused throughout likelihood evaluation. There is no variant-square identity, weighted co-carriage matrix, full haplotype matrix, or pair-feature matrix. With `m = 2n` haplotypes, `p` variants, and batch size `b`, construction arrays scale as `O(m² + pb + mb)` plus the LinearARG operator's own workspace. The cached interaction matrix is `O(n²)`. Raw inputs use batches of variant columns for the squared-feature correction.
 
 The additive GRM remains `C H H^T C^T`. Its normalization diagonal is computed from squared column norms of `H^T C^T`, also in batches. Trace and diagonal normalization therefore retain their definitions without constructing a variant-sized identity.
 
@@ -80,10 +76,16 @@ HWE supplies the reference genotype variance `2p(1-p)`; the program does not tes
 HWE or assert that every sample satisfies it. The realized mean diagonal need
 not be exactly one, and the default additive kernel is not subsequently rescaled.
 
-For the default ordered/self interaction mode:
+The standardized binary allele `z_j` satisfies
+`z_j² = 1 + c_j z_j`, with `c_j = (1 - 2p_j) / sqrt(p_j (1-p_j))`.
+This gives the self-pair correction using one additional weighted Gram
+product in haplotype batches. For M polymorphic variants we compute
 
 ```text
-B = C [(H* H*.T) elementwise-squared] C.T
+G = H* H*.T
+D[i,j] = G[i,i] + G[j,j] - M
+S S.T = H* diag(c²) H*.T + D
+B = 0.5 C (G ⊙ G - S S.T) C.T
 J = I - 11.T / n
 B_centered = J B J
 K_H = B_centered / (trace(B_centered) / n)
@@ -91,21 +93,20 @@ K_H = B_centered / (trace(B_centered) / n)
 
 Centering is performed after forming the products and combining haplotypes,
 which centers diploid interaction features across individuals. Standardizing
-haplotypes alone would not center those features. The same final centering
-applies to unordered/off-diagonal mode. Kernel normalization occurs before REML
+haplotypes alone would not center those features. Kernel normalization occurs before REML
 projection and is not repeated in contrast space. A nonpositive interaction
 trace raises an error rather than fitting an undefined normalized component.
 
 This inverse-frequency weighting emphasizes rare alleles and pairs involving
 them. LD influences pair-feature variance; constituent standardization does not
-make all pair features have unit variance. Self-pairs and LD can produce overlap
+make all pair features have unit variance. LD can produce overlap
 between additive and interaction components. The H×H variance is therefore not
 an orthogonal decomposition of purely nonadditive variation.
 
-`--no-standardize` restores the previous construction. The Python kernel classes
-retain their previous defaults: explicitly supply `StandardizedHaplotypeOperator`,
-`divisor=2*M, normalization=False` to the additive constructor, and
-`center_features=True` to the interaction constructor for the CLI convention.
+`--no-standardize` disables frequency scaling. Both paths require at least
+two polymorphic variants and exclude self-interactions. In Python, use
+`build_regional_kernels(StandardizedHaplotypeOperator(graph))` for the
+default CLI convention.
 Output records the allele-frequency reference, cohort size, transformations,
 interaction mode, and variant counts. Frequencies and thus weights can differ
 between genes if missing phenotypes change the retained cohort.

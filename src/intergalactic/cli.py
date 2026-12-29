@@ -596,7 +596,20 @@ def _fit_region(
             kernel_haplotypes.shape[1],
             n_monomorphic,
         )
+    else:
+        # Fixed alternate alleles would turn a raw pair into a single-variant feature.
+        graph = aslinearoperator(kernel_haplotypes)
+        counts = graph.rmatmat(np.ones((graph.shape[0], 1))).ravel()
+        retained = np.flatnonzero((counts > 0) & (counts < graph.shape[0]))
+        n_monomorphic = graph.shape[1] - retained.size
+        if n_monomorphic:
+            selector = csr_matrix(
+                (np.ones(retained.size), (retained, np.arange(retained.size))), shape=(graph.shape[1], retained.size)
+            )
+            kernel_haplotypes = graph @ aslinearoperator(selector)
     n_kernel_variants = int(kernel_haplotypes.shape[1])
+    if n_kernel_variants < 2:
+        raise ValueError("interaction kernels require at least two polymorphic variants after sample selection")
     normalization = not args.no_normalize
     haplotype_center = args.center and not args.standardize
     logger.info("Constructing additive GRM and HxH kernel together (batch_size=%d)", args.kernel_batch_size)
@@ -719,7 +732,8 @@ def _add_model_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--interaction-mode",
         choices=[mode.value for mode in InteractionMode],
-        default=InteractionMode.ORDERED_SELF.value,
+        default=InteractionMode.UNORDERED_OFFDIAG.value,
+        help="only unordered pairs of distinct variants are supported",
     )
     parser.add_argument(
         "--kernel-batch-size",

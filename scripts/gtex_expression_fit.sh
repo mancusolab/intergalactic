@@ -110,6 +110,10 @@ zcat "$expression_file" | awk \
   safe_gene=${gene//[^[:alnum:]_.-]/_}
   result_file="${output_dir}/${safe_gene}.json"
   if [[ -e "$result_file" ]]; then
+    if ! grep -Eq '"interaction_mode"[[:space:]]*:[[:space:]]*"unordered_offdiag"' "$result_file"; then
+      printf '[%s] incompatible or missing interaction mode in %s. Use a new output directory.\n' "$tissue" "$result_file" >&2
+      exit 1
+    fi
     printf '[%s] skip %s (result already exists)\n' "$tissue" "$gene"
     continue
   fi

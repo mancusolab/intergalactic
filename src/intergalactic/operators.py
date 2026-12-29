@@ -494,54 +494,70 @@ class _GramBuilder:
                 raise ValueError("blocks must not be empty")
             if np.any((block_array < 0) | (block_array >= p)):
                 raise ValueError("block variant indices are out of bounds")
+            if np.unique(block_array).size != block_array.size:
+                raise ValueError("repeated variant indices would introduce self-interactions")
             normalized.append(block_array)
         return normalized
 
-    def _block_gram(self, block: npt.NDArray[np.int64]) -> npt.NDArray[np.floating]:
+    def _block_gram(self, block: np.ndarray, weights: np.ndarray | None = None) -> npt.NDArray[np.floating]:
         """Construct H_block H_block.T using bounded batches of haplotype basis vectors."""
         rows, variants = self.linear_arg.shape
         dtype = np.dtype(np.float64)
         gram = np.empty((rows, rows), dtype=dtype)
-        # Counts preserve repeated indices, as explicit H[:, block] would.
-        counts = np.bincount(block, minlength=variants).astype(dtype)
+        coefficients = np.zeros(variants, dtype=dtype)
+        coefficients[block] = 1.0 if weights is None else weights
         for start in range(0, rows, self.batch_size):
             stop = min(start + self.batch_size, rows)
             basis = np.zeros((rows, stop - start), dtype=dtype)
             basis[np.arange(start, stop), np.arange(stop - start)] = 1
             if self.center:
                 basis -= basis.mean(axis=0, keepdims=True)
-            weights = np.asarray(self.linear_arg.T @ basis) * counts[:, None]
-            columns = np.asarray(self.linear_arg @ weights)
+            weighted = np.asarray(self.linear_arg.T @ basis) * coefficients[:, None]
+            columns = np.asarray(self.linear_arg @ weighted)
             if self.center:
                 columns = columns - columns.mean(axis=0, keepdims=True)
             gram[:, start:stop] = columns
         return (gram + gram.T) * 0.5
 
-    def _squared_feature_gram(self, block: npt.NDArray[np.int64]) -> npt.NDArray[np.floating]:
+    def _squared_feature_gram(self, block: np.ndarray) -> tuple[np.ndarray, int]:
         """Sum squared-column outer products to remove self pairs, including after centering."""
         rows, variants = self.linear_arg.shape
         dtype = np.dtype(np.float64)
         gram = np.zeros((rows, rows), dtype=dtype)
+        polymorphic = 0
         for start in range(0, len(block), self.batch_size):
             indices = block[start : start + self.batch_size]
             selector = np.zeros((variants, len(indices)), dtype=dtype)
             selector[indices, np.arange(len(indices))] = 1
             columns = np.asarray(self.linear_arg @ selector)
+            polymorphic += int(np.count_nonzero(np.ptp(columns, axis=0)))
             if self.center:
                 columns = columns - columns.mean(axis=0, keepdims=True)
             squared = np.square(columns)
             gram += squared @ squared.T
-        return gram
+        return gram, polymorphic
 
-    def matrices(self, block: np.ndarray, mode: InteractionMode) -> tuple[np.ndarray, np.ndarray]:
-        """Collapse once before squaring and once after all batches are combined."""
+    def matrices(self, block: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Remove self-pairs before collapsing haplotypes and count each i < j once."""
+        if len(block) < 2:
+            raise ValueError("interaction kernels require at least two polymorphic variants")
         gram = self._block_gram(block)
         additive = _collapse(gram)
+        if isinstance(self.linear_arg, StandardizedHaplotypeOperator):
+            # For binary alleles, Z² = 1 + Z*c, c = (1-2p)/sqrt(p(1-p)).
+            # Thus S S.T for S = Z² needs just one more weighted graph product.
+            p = self.linear_arg.allele_frequencies[block]
+            weights = (1 - 2 * p) ** 2 / (p * (1 - p))
+            self_pairs = self._block_gram(block, weights)
+            diagonal = gram.diagonal()
+            self_pairs += diagonal[:, None] + diagonal[None, :] - len(block)
+        else:
+            self_pairs, polymorphic = self._squared_feature_gram(block)
+            if polymorphic < 2:
+                raise ValueError("interaction kernels require at least two polymorphic variants")
         np.square(gram, out=gram)
-        if mode == InteractionMode.UNORDERED_OFFDIAG:
-            gram -= self._squared_feature_gram(block)
-            gram *= 0.5
-        return additive, _collapse(gram)
+        gram -= self_pairs
+        return additive, 0.5 * _collapse(gram)
 
 
 def _center_features(matrix: np.ndarray) -> np.ndarray:
@@ -553,12 +569,12 @@ def _center_features(matrix: np.ndarray) -> np.ndarray:
 def build_regional_kernels(
     linear_arg: LinearOperator | np.ndarray,
     *,
-    interaction_mode: InteractionMode | str = InteractionMode.ORDERED_SELF,
+    interaction_mode: InteractionMode | str = InteractionMode.UNORDERED_OFFDIAG,
     normalization: Normalization = True,
     center: bool = False,
     batch_size: int = 64,
 ) -> tuple[_CachedKernel, _CachedKernel]:
-    """Build both diploid kernels in one pass over haplotype Gram columns.
+    """Build additive and distinct-pair kernels from shared haplotype Gram columns.
 
     Pass a StandardizedHaplotypeOperator for the GTEx convention. Its dosage
     kernel uses divisor 2M and interaction features are centered after pairing.
@@ -567,7 +583,8 @@ def build_regional_kernels(
     graph = aslinearoperator(linear_arg)
     validate_haplotype_count(graph.shape[0])
     builder = _GramBuilder(graph, center, batch_size)
-    additive, interaction = builder.matrices(np.arange(graph.shape[1]), normalize_interaction_mode(interaction_mode))
+    normalize_interaction_mode(interaction_mode)
+    additive, interaction = builder.matrices(np.arange(graph.shape[1]))
     if isinstance(linear_arg, StandardizedHaplotypeOperator):
         additive /= 2 * graph.shape[1]
         return _CachedKernel(additive, None), _CachedKernel(_center_features(interaction), normalization)
@@ -584,7 +601,7 @@ class SameHaplotypeInteractionKernel(_CachedKernel):
         *,
         variant_indices: object | None = None,
         blocks: object | None = None,
-        interaction_mode: InteractionMode | str = InteractionMode.ORDERED_SELF,
+        interaction_mode: InteractionMode | str = InteractionMode.UNORDERED_OFFDIAG,
         normalization: Normalization = True,
         center: bool = False,
         center_features: bool = False,
@@ -596,11 +613,15 @@ class SameHaplotypeInteractionKernel(_CachedKernel):
             raise ValueError("linear_arg row count must equal 2 * diploid_map.n_individuals")
         if variant_indices is not None and blocks is not None:
             raise ValueError("variant_indices and blocks are mutually exclusive")
-        mode = normalize_interaction_mode(interaction_mode)
+        normalize_interaction_mode(interaction_mode)
         builder = _GramBuilder(graph, center, batch_size)
         matrix = np.zeros((diploid_map.n_individuals, diploid_map.n_individuals))
-        for block in builder._normalize_blocks(variant_indices=variant_indices, blocks=blocks):
-            matrix += builder.matrices(block, mode)[1]
+        selected = builder._normalize_blocks(variant_indices=variant_indices, blocks=blocks)
+        if not any(len(block) >= 2 for block in selected):
+            raise ValueError("interaction kernels require at least two polymorphic variants in a block")
+        for block in selected:
+            if len(block) >= 2:
+                matrix += builder.matrices(block)[1]
         if center_features:
             matrix = _center_features(matrix)
         if graph.dtype == np.float32 and not normalization:

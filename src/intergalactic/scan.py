@@ -268,7 +268,9 @@ def _scan_gene(
         payload = json.loads(output.read_text())
         if payload.get("gene_id") != gene or payload.get("region") != region or not payload.get("success"):
             raise ValueError(f"existing result does not match gene/region or did not converge: {output}")
-        status, message = "skipped", "existing successful result; settings not revalidated"
+        if payload.get("kernel_scaling", {}).get("interaction_mode") != args.interaction_mode:
+            raise ValueError(f"existing result has incompatible or missing interaction mode: {output}")
+        status, message = "skipped", "existing distinct-pair fit; other settings not revalidated"
         logger.info("Skipping existing result: %s", output)
     else:
         gene_args = argparse.Namespace(**vars(args))

@@ -8,13 +8,11 @@ The package targets variance-component models over stacked phased haplotypes. If
 K_H = C Phi(H) Phi(H)^T C^T
 ```
 
-where `Phi(h) = h ⊗ h` is applied to each physical haplotype. This is not genotype-level GxG:
-
-```text
-Phi(C H) Phi(C H)^T
-```
-
-because genotype-level GxG includes cross-haplotype maternal-by-paternal terms. Those terms are not the target for cis-regulatory grammar.
+Each feature is a product `h[i] * h[j]` with `i < j` on one physical
+haplotype. For example, two variants carried on opposite haplotypes contribute
+no raw pair feature. A genotype-level product would include that cross term.
+Regions with fewer than two polymorphic variants after sample selection cannot
+be fitted.
 
 See [docs/covariance-model.md](docs/covariance-model.md) for the covariance model and operator identities.
 
@@ -49,10 +47,11 @@ It receives no further trace normalization.
 H×H uses the same standardized haplotypes. Its individual-level interaction
 features are centered after haplotype combination, then the kernel is scaled to
 mean diagonal one. This weighting does not standardize each pair feature to unit
-variance or remove overlap with additive effects. The default still includes
-ordered pairs and self-pairs.
+variance or remove overlap with additive effects. Only distinct unordered
+pairs are supported (`unordered_offdiag`). Analyses that included self-pairs
+must be rerun in a fresh directory or with `--overwrite`.
 
-Use `--no-standardize` to reproduce the previous kernel construction; `--center`
+Use `--no-standardize` for unscaled alleles. The `--center` option
 then controls haplotype centering. `--no-normalize` disables H×H trace scaling
 (and additive trace scaling in legacy mode); the standardized additive GRM
 always retains its conventional `1/m` factor. JSON reports `kernel_scaling`,
@@ -111,7 +110,7 @@ The region is `[max(0, BED_start - window), BED_start + window)`, with `--window
 
 Covariates are read once. Every gene uses the same fitting options available to `fit`; its samples are aligned independently, including any missing expression values. Results are written as `GENE_ID.json` with unsafe filename characters replaced by underscores; colliding names are rejected. `summary.tsv` records each gene's status and estimates, and `scan.log` records progress. Summary and log files are replaced each invocation. Gene failures and nonconvergence are recorded, and analysis proceeds to the next gene by default; `--fail-fast` stops at the first failure. Any failed gene gives a nonzero exit status, as does an empty selection.
 
-Existing gene results cause an error unless `--overwrite` or `--skip-existing` is specified. Skipping requires a successful result with matching gene ID and region; it does not compare all analysis settings, so use it only to resume the same analysis. Prefer separate output directories for different tissues, chromosomes, or analysis settings.
+Existing gene results cause an error unless `--overwrite` or `--skip-existing` is specified. Skipping requires a successful result with matching gene ID, region and interaction mode. Other settings are not checked. Prefer separate output directories for different tissues, chromosomes, or analysis settings.
 
 
 ### Per-gene p-values
