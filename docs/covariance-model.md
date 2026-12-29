@@ -20,25 +20,19 @@ where `Phi(h) = h ⊗ h` is applied row-wise to haplotypes. For ordered pairs in
 Phi(h_i)^T Phi(h_j) = (h_i^T h_j)^2
 ```
 
-For unordered off-diagonal interactions, self-pair terms are removed:
+## Regional construction
+
+Let `G = H H^T`. The default regional builder forms columns of G in batches of up to 64 by applying `H (H^T E)` to columns E of the haplotype identity. With centering enabled, it subtracts the row and column means and adds back the grand mean. This is equivalent to centering the variant columns of H.
+
+The builder sums each adjacent 2-by-2 block of G for the additive kernel and of its elementwise square for the interaction kernel. Only the two diploid matrices persist. Building them requires sample-quadratic storage plus graph workspace. A subsequent kernel product costs O(n²) independently of the number of variants.
+
+For unordered off-diagonal interactions, let Z be the optionally centered haplotype matrix, G = Z Z^T, and S = Z ∘ Z. The haplotype kernel before diploid pairing is
 
 ```text
-0.5 * ((H H^T)^2 - H H^T)
+0.5 * (G ∘ G - S S^T)
 ```
 
-The implemented exact backend avoids materializing `Phi(H)`. For a vector `v`, it lifts to haplotype weights `w = C^T v`, forms a local weighted co-carriage matrix:
-
-```text
-B = H^T diag(w) H
-```
-
-and evaluates each haplotype row with:
-
-```text
-u_i = h_i^T B h_i
-```
-
-The diploid result is `C u`. Block-local kernels apply the same identity per regulatory block and sum the products.
+Here ∘ denotes elementwise multiplication. For binary uncentered haplotypes S equals Z. The off-diagonal and explicit block paths temporarily materialize the selected haplotypes in sample batches. Independent block kernels are summed before normalization, excluding cross-block interactions.
 
 This differs from genotype-level GxG:
 
@@ -56,50 +50,29 @@ K = sigma_A^2 K_A + sigma_H^2 K_H + sigma_e^2 I
 
 Trace normalization scales a component so `trace(K) / n = 1`. Diagonal normalization applies `D^-1/2 K D^-1/2`, where `D = diag(K)`.
 
-## Likelihood evaluation
+## Exact AI-REML
 
-The likelihood path evaluates:
-
-```text
-log p(y | sigma_A^2, sigma_H^2, sigma_e^2, beta_hat)
-```
-
-under the Gaussian covariance above, but the implementation does not materialize `K_A`, `K_H`, or the combined covariance matrix. It builds a covariance `LinearOperator`:
+Let V be the diploid covariance above and X the supplied n × p fixed-effect design. The design must have full column rank and p < n. There is no implicit intercept. With no covariates, p is zero and all design corrections vanish.
 
 ```text
-v -> sigma_A^2 K_A v + sigma_H^2 K_H v + sigma_e^2 v
+M = X^T V^-1 X
+beta_hat = M^-1 X^T V^-1 y
+P = V^-1 - V^-1 X M^-1 X^T V^-1
+alpha = P y
+log L_R = -0.5 [(n-p) log(2 pi) + log|V| + log|M| + y^T P y]
 ```
 
-With no covariates, the quadratic form `y^T K^-1 y` is computed by conjugate gradients. With a fixed-effect design matrix `X`, the implementation profiles `beta` by generalized least squares:
+This convention omits the design-only constant 0.5 log|X^T X|. Compare restricted likelihoods with the same fixed-effect design and samples.
+
+For each candidate variance vector the evaluator factors V = L L^T and computes a thin QR factorization of L^-1 X = Q R. The two log determinants are twice the sums of the logs of the absolute diagonal entries of L and R respectively. With B = (I - Q Q^T) L^-1, the projection is P = B^T B. The trace terms use all entries of P.
+
+For K_i in (K_A, K_H, I), the variance-scale score and average information are
 
 ```text
-beta_hat = (X^T K^-1 X)^-1 X^T K^-1 y
+s_i = 0.5 [alpha^T K_i alpha - tr(P K_i)]
+AI_ij = 0.5 (B K_i alpha)^T (B K_j alpha)
 ```
 
-The residual quadratic form `(y - X beta_hat)^T K^-1 (y - X beta_hat)` is then used in the profiled ML likelihood. The solves for `K^-1 y` and each column of `K^-1 X` use covariance matvecs. The log determinant is estimated with Lanczos quadrature using covariance matvecs. For small deterministic tests, `logdet_probe_mode="basis"` and `lanczos_rank >= n` produce the full-basis Lanczos result without constructing the dense covariance matrix.
+The optimizer maximizes the local model s^T d - 0.5 d^T AI d over the intersection of the variance bounds and a box trust region. It considers the unconstrained solution and every face, edge and corner of this three-dimensional box. The default lower bound is 1e-10. The ratio of actual to predicted restricted likelihood gain determines acceptance and radius changes.
 
-For variance component `i` with component matrix `K_i`, the likelihood score is:
-
-```text
-0.5 * (alpha^T K_i alpha - tr(P K_i))
-```
-
-where `P = K^-1` and `alpha = P (y - X beta_hat)`. Trace terms are estimated with the same matvec-only probe machinery used by the likelihood path. The reported Hessian-like matrix is the AI-REML average-information matrix:
-
-```text
-AI_ij = 0.5 * (K_i alpha)^T P (K_j alpha)
-```
-
-The optimizer works on the log-variance scale so fitted components remain positive:
-
-```text
-theta = log([sigma_A^2, sigma_H^2, sigma_e^2])
-```
-
-At each iteration it evaluates the analytic log-scale score and the chain-rule AI approximation, then proposes a bounded trust-region Newton-like step:
-
-```text
-AI_log(theta) delta ~= score_log(theta)
-```
-
-The step is accepted only when the matvec-only likelihood evaluation improves enough relative to the local quadratic model. Stochastic probe modes (`"rademacher"` and `"normal"`) trade log-determinant accuracy for fewer matvecs. REML fixed-effect adjustments are a separate future extension.
+Step sizes are measured in units of the ordinary least squares residual mean square, floored at the lower bound and machine epsilon. The projected score uses the same scaling and ignores only outward directions at active bounds. A small step alone indicates a stall. Only the projected score test can report success.

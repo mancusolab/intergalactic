@@ -1,5 +1,7 @@
 # pattern: Imperative Shell
 
+"""Align regional LinearARG data with phenotype tables and run an AI-REML fit."""
+
 from __future__ import annotations
 
 import argparse
@@ -7,7 +9,7 @@ import importlib
 import json
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -15,9 +17,12 @@ import numpy as np
 import numpy.typing as npt
 import polars as pl
 
+from scipy.sparse import csr_matrix
+from scipy.sparse.linalg import aslinearoperator, LinearOperator
+
 from .kernels import validate_haplotype_count
-from .likelihood import optimize_variance_components, VarianceComponents
-from .operators import AdditiveHaplotypeKernel, DiploidHaplotypeMap, InteractionMode, SameHaplotypeInteractionKernel
+from .likelihood import optimize_variance_components, VarianceComponentFit, VarianceComponents
+from .operators import build_regional_kernels, InteractionMode
 
 
 @dataclass(frozen=True)
@@ -41,6 +46,8 @@ class ModelInputs:
 
 @dataclass(frozen=True)
 class Region:
+    """Half-open interval with the optional chromosome prefix removed."""
+
     chrom: str
     start: int
     end: int
@@ -144,6 +151,7 @@ def load_model_inputs(
     covariate_columns: Sequence[str] | None = None,
     phenotype_separator: str | None = None,
     covariate_separator: str | None = None,
+    allow_missing_samples: bool = False,
 ) -> ModelInputs:
     """Load and align phenotype/covariate tables to LinearARG individual IDs."""
     ordered_samples = pl.DataFrame(
@@ -167,13 +175,19 @@ def load_model_inputs(
         joined = joined.join(covariates, on="sample_id", how="left", validate="1:1")
 
     materialized = joined.sort("_row_order").collect()
-    missing_phenotypes = _missing_values(materialized, ["phenotype"])
-    if missing_phenotypes:
-        raise ValueError(f"missing phenotype values for samples: {', '.join(missing_phenotypes[:5])}")
-    if covariate_names:
-        missing_covariates = _missing_values(materialized, covariate_names)
-        if missing_covariates:
-            raise ValueError(f"missing covariate values for samples: {', '.join(missing_covariates[:5])}")
+    value_columns = ["phenotype", *covariate_names]
+    if allow_missing_samples:
+        materialized = materialized.filter(~pl.any_horizontal(*(pl.col(column).is_null() for column in value_columns)))
+        if materialized.height == 0:
+            raise ValueError("no LinearARG samples have both phenotype and covariate values")
+    else:
+        missing_phenotypes = _missing_values(materialized, ["phenotype"])
+        if missing_phenotypes:
+            raise ValueError(f"missing phenotype values for samples: {', '.join(missing_phenotypes[:5])}")
+        if covariate_names:
+            missing_covariates = _missing_values(materialized, covariate_names)
+            if missing_covariates:
+                raise ValueError(f"missing covariate values for samples: {', '.join(missing_covariates[:5])}")
 
     phenotype_values = materialized.get_column("phenotype").to_numpy().astype(np.float64, copy=False)
     covariate_values = (
@@ -188,6 +202,7 @@ def load_model_inputs(
 
 
 def parse_region(region: str) -> Region:
+    """Parse chrom:start-end and normalize chromosome labels for comparison."""
     try:
         chrom, interval = region.split(":", maxsplit=1)
         start, end = interval.split("-", maxsplit=1)
@@ -242,10 +257,18 @@ def select_block_name(blocks: pl.DataFrame | None, *, region: str | None) -> str
     return matches[0]
 
 
-def _region_bed(region: str) -> pl.DataFrame:
+def _region_bed(region: str, *, variant_chromosomes: Sequence[str] | None = None) -> pl.DataFrame:
     parsed = parse_region(region)
+    chromosome = parsed.chrom
+    if variant_chromosomes is not None:
+        available = {str(value) for value in variant_chromosomes}
+        prefixed = f"chr{parsed.chrom}"
+        if prefixed in available:
+            chromosome = prefixed
+        elif parsed.chrom not in available:
+            chromosome = region.split(":", maxsplit=1)[0]
     return pl.DataFrame(
-        {"chrom": [parsed.chrom], "chromStart": [parsed.start], "chromEnd": [parsed.end]},
+        {"chrom": [chromosome], "chromStart": [parsed.start], "chromEnd": [parsed.end]},
         schema={"chrom": pl.String, "chromStart": pl.Int64, "chromEnd": pl.Int64},
     )
 
@@ -255,12 +278,23 @@ def _import_linear_dag() -> tuple[Any, Any, Any | None]:
         from linear_dag import LinearARG, list_blocks
     except ImportError as error:
         raise RuntimeError("linear_dag must be importable to load a LinearARG bundle") from error
-    linear_arg_zarr_reader: Any | None = None
     try:
-        linear_arg_zarr_reader = getattr(importlib.import_module("linear_dag.core.zarr_io"), "LinearARGZarrReader")
+        zarr_io = importlib.import_module("linear_dag.core.zarr_io")
     except ImportError:
-        pass
-    return LinearARG, list_blocks, linear_arg_zarr_reader
+        return LinearARG, list_blocks, None
+    return LinearARG, list_blocks, getattr(zarr_io, "LinearARGZarrReader", None)
+
+
+def _chromosome_labels(variants: object) -> list[str] | None:
+    """Read only chromosome labels from BED or VCF metadata before matching prefixes."""
+    if not isinstance(variants, (pl.DataFrame, pl.LazyFrame)):
+        return None
+    table = variants.lazy()
+    names = table.collect_schema().names()
+    for column in ("chrom", "CHROM"):
+        if column in names:
+            return table.select(pl.col(column).cast(pl.String).unique()).collect().get_column(column).to_list()
+    return None
 
 
 def load_linear_arg_selection(path: Path, *, region: str | None) -> LinearArgSelection:
@@ -280,10 +314,14 @@ def load_linear_arg_selection(path: Path, *, region: str | None) -> LinearArgSel
         block_name = select_block_name(blocks, region=region)
         linear_arg = LinearARG.read(path, block=block_name, load_metadata=region is not None)
 
-    if region is not None and getattr(linear_arg, "variants", None) is None and block_name != region:
-        raise ValueError("region filtering requires variant metadata on the selected LinearARG")
-    if region is not None and getattr(linear_arg, "variants", None) is not None:
-        linear_arg.filter_variants_by_bed(_region_bed(region))
+    if region is not None:
+        variants = getattr(linear_arg, "variants", None)
+        if variants is None:
+            if block_name != region:
+                raise ValueError("region filtering requires variant metadata on the selected LinearARG")
+        else:
+            labels = _chromosome_labels(variants)
+            linear_arg.filter_variants_by_bed(_region_bed(region, variant_chromosomes=labels))
     return LinearArgSelection(linear_arg=linear_arg, block_name=block_name, region=region)
 
 
@@ -309,6 +347,33 @@ def individual_ids_from_linear_arg(linear_arg: Any) -> list[str]:
     return individual_ids
 
 
+def _linear_arg_for_samples(
+    linear_arg: Any, sample_ids: Sequence[str], selected_sample_ids: Sequence[str]
+) -> LinearOperator:
+    """Return a haplotype operator containing only selected diploid individuals."""
+    base = aslinearoperator(linear_arg)
+    individual_indices = {sample_id: index for index, sample_id in enumerate(sample_ids)}
+    missing = [sample_id for sample_id in selected_sample_ids if sample_id not in individual_indices]
+    if missing:
+        raise ValueError(f"selected samples are absent from LinearARG: {', '.join(missing[:5])}")
+    haplotype_indices = np.asarray(
+        [
+            hap_index
+            for sample_id in selected_sample_ids
+            for hap_index in (2 * individual_indices[sample_id], 2 * individual_indices[sample_id] + 1)
+        ],
+        dtype=np.intp,
+    )
+
+    # Composing operators preserves batched forward and transpose graph traversals.
+    size = len(haplotype_indices)
+    selector = csr_matrix(
+        (np.ones(size), (np.arange(size), haplotype_indices)),
+        shape=(size, base.shape[0]),
+    )
+    return aslinearoperator(selector) @ base
+
+
 def _initial_components(args: argparse.Namespace) -> VarianceComponents | None:
     values = (args.initial_sigma_a2, args.initial_sigma_h2, args.initial_sigma_e2)
     if all(value is None for value in values):
@@ -319,7 +384,7 @@ def _initial_components(args: argparse.Namespace) -> VarianceComponents | None:
 
 
 def _fit_payload(
-    *, args: argparse.Namespace, selection: LinearArgSelection, inputs: ModelInputs, fit: Any
+    *, args: argparse.Namespace, selection: LinearArgSelection, inputs: ModelInputs, fit: VarianceComponentFit
 ) -> dict[str, Any]:
     return {
         "linear_arg_path": str(args.linear_arg_bundle),
@@ -344,8 +409,8 @@ def _fit_payload(
         "rejected_steps": int(fit.rejected_steps),
         "trust_radius": float(fit.trust_radius),
         "logdet_method": str(fit.logdet_method),
-        "num_logdet_probes": int(fit.num_logdet_probes),
-        "lanczos_rank": int(fit.lanczos_rank),
+        "method": "AI-REML",
+        "projected_score_norm": float(fit.projected_score_norm),
     }
 
 
@@ -358,7 +423,13 @@ def _write_payload(payload: dict[str, Any], output: Path | None) -> None:
 
 
 def run_fit(args: argparse.Namespace) -> int:
+    """Write the last accepted fit and return status 1 on nonconvergence."""
     selection = load_linear_arg_selection(args.linear_arg_bundle, region=args.region)
+    if selection.linear_arg.shape[1] == 0:
+        region_description = args.region or selection.block_name or "selected LinearARG block"
+        raise ValueError(
+            f"no LinearARG variants found in {region_description}; choose a wider region or one containing variants"
+        )
     sample_ids = individual_ids_from_linear_arg(selection.linear_arg)
     inputs = load_model_inputs(
         phenotype_path=args.phenotype,
@@ -370,20 +441,16 @@ def run_fit(args: argparse.Namespace) -> int:
         covariate_columns=args.covariate_columns,
         phenotype_separator=args.phenotype_separator,
         covariate_separator=args.covariate_separator,
+        allow_missing_samples=args.allow_sample_subset,
     )
-    diploid_map = DiploidHaplotypeMap.from_haplotypes(selection.linear_arg.shape[0])
-    normalization = not args.no_normalize
-    additive = AdditiveHaplotypeKernel(
+    if args.allow_sample_subset and len(inputs.sample_ids) != len(sample_ids):
+        selection = replace(
+            selection, linear_arg=_linear_arg_for_samples(selection.linear_arg, sample_ids, inputs.sample_ids)
+        )
+    additive, interaction = build_regional_kernels(
         selection.linear_arg,
-        diploid_map,
-        normalization=normalization,
-        center=args.center,
-    )
-    interaction = SameHaplotypeInteractionKernel(
-        selection.linear_arg,
-        diploid_map,
         interaction_mode=args.interaction_mode,
-        normalization=normalization,
+        normalization=not args.no_normalize,
         center=args.center,
     )
     fit = optimize_variance_components(
@@ -393,22 +460,16 @@ def run_fit(args: argparse.Namespace) -> int:
         initial=_initial_components(args),
         covariates=inputs.covariates,
         maxiter=args.maxiter,
-        logdet_probe_mode=args.logdet_probe_mode,
-        num_logdet_probes=args.num_logdet_probes,
-        lanczos_rank=args.lanczos_rank,
-        seed=args.seed,
-        cg_rtol=args.cg_rtol,
-        cg_atol=args.cg_atol,
-        cg_maxiter=args.cg_maxiter,
     )
     _write_payload(_fit_payload(args=args, selection=selection, inputs=inputs, fit=fit), args.output)
-    return 0
+    return 0 if fit.success else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
+    """Build the command parser without importing the optional LinearARG reader."""
     parser = argparse.ArgumentParser(prog="intergalactic")
     subparsers = parser.add_subparsers(dest="command", required=True)
-    fit = subparsers.add_parser("fit", help="fit variance components for one LinearARG region")
+    fit = subparsers.add_parser("fit", help="fit exact AI-REML for one LinearARG region")
     fit.add_argument("linear_arg_bundle", type=Path)
     fit.add_argument("--region", help="target region of the form chrom:start-end")
     fit.add_argument("--phenotype", type=Path, required=True)
@@ -416,32 +477,31 @@ def build_parser() -> argparse.ArgumentParser:
     fit.add_argument("--phenotype-column", required=True)
     fit.add_argument("--phenotype-separator")
     fit.add_argument("--covariates", type=Path)
+    fit.add_argument(
+        "--allow-sample-subset",
+        action="store_true",
+        help="fit only LinearARG individuals with non-missing phenotype and covariate values",
+    )
     fit.add_argument("--covariate-id-column")
-    fit.add_argument("--covariate-columns", nargs="+")
+    fit.add_argument("--covariate-columns", nargs="+", help="fixed effects, including an intercept column if needed")
     fit.add_argument("--covariate-separator")
     fit.add_argument(
         "--interaction-mode",
         choices=[mode.value for mode in InteractionMode],
         default=InteractionMode.ORDERED_SELF.value,
     )
-    fit.add_argument("--center", action="store_true")
-    fit.add_argument("--no-normalize", action="store_true")
+    fit.add_argument("--center", action="store_true", help="center each variant before forming interactions")
+    fit.add_argument("--no-normalize", action="store_true", help="skip mean-diagonal scaling of both kernels")
     fit.add_argument("--initial-sigma-a2", type=float)
     fit.add_argument("--initial-sigma-h2", type=float)
     fit.add_argument("--initial-sigma-e2", type=float)
     fit.add_argument("--maxiter", type=int, default=1000)
-    fit.add_argument("--logdet-probe-mode", choices=["rademacher", "normal", "basis"], default="rademacher")
-    fit.add_argument("--num-logdet-probes", type=int, default=16)
-    fit.add_argument("--lanczos-rank", type=int, default=32)
-    fit.add_argument("--seed", type=int, default=0)
-    fit.add_argument("--cg-rtol", type=float, default=1e-6)
-    fit.add_argument("--cg-atol", type=float, default=0.0)
-    fit.add_argument("--cg-maxiter", type=int)
     fit.add_argument("--output", type=Path)
     fit.set_defaults(func=run_fit)
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    """Dispatch the requested command and return its process exit status."""
     args = build_parser().parse_args(argv)
     return int(args.func(args))

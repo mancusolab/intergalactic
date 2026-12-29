@@ -3,10 +3,11 @@
 import numpy as np
 import pytest
 
-from scipy.sparse.linalg import aslinearoperator
+from scipy.sparse.linalg import aslinearoperator, LinearOperator
 
 from intergalactic import (
     AdditiveHaplotypeKernel,
+    build_regional_kernels,
     DiagonalNormalizer,
     DiploidHaplotypeMap,
     InteractionMode,
@@ -175,3 +176,51 @@ def test_unnormalized_kernels_preserve_float32_dtype():
 
     assert additive.matvec(vector).dtype == np.float32
     assert interaction.matvec(vector).dtype == np.float32
+
+
+@pytest.mark.parametrize("center", [False, True])
+@pytest.mark.parametrize("mode", list(InteractionMode))
+@pytest.mark.parametrize("normalize", [False, True])
+def test_regional_kernels_match_explicit_pair_features(center, mode, normalize):
+    h = _haplotypes().astype(np.int8)
+    additive, interaction = build_regional_kernels(h, center=center, interaction_mode=mode, normalization=normalize)
+    z = h.astype(float)
+    if center:
+        z -= z.mean(axis=0)
+    if mode == InteractionMode.ORDERED_SELF:
+        pairs = (z[:, :, None] * z[:, None, :]).reshape(len(z), -1)
+    else:
+        i, j = np.triu_indices(z.shape[1], 1)
+        pairs = z[:, i] * z[:, j]
+    for kernel, features in [(additive, z), (interaction, pairs)]:
+        diploid = _pairing_matrix(3) @ features
+        expected = diploid @ diploid.T
+        if normalize:
+            expected /= expected.trace() / 3
+        np.testing.assert_allclose(kernel.matmat(np.eye(3)), expected, atol=1e-12)
+
+
+def test_regional_kernels_share_batched_graph_products_and_cache_results():
+    h = np.ones((130, 500), dtype=np.int8)
+    calls = []
+
+    def product(matrix, values):
+        assert values.shape[1] <= 64
+        calls.append(values.shape)
+        return matrix @ values
+
+    class RecordingGraph(LinearOperator):
+        def _matmat(self, X):
+            return product(h, X)
+
+        def _rmatmat(self, X):
+            return product(h.T, X)
+
+    graph = RecordingGraph(h.dtype, h.shape)
+    additive, interaction = build_regional_kernels(graph)
+    assert sum(width for rows, width in calls if rows == len(h)) == len(h)
+    calls.clear()
+    for kernel in (additive, interaction):
+        np.testing.assert_allclose(kernel.matvec(np.ones(65)), 65)
+        np.testing.assert_allclose(kernel.matmat(np.eye(65)), 1)
+    assert not calls

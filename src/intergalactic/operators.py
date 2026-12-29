@@ -1,10 +1,12 @@
 # pattern: Functional Core
 
+"""Construct diploid genetic kernels from adjacent pairs of phased haplotypes."""
+
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
-from typing import Callable, Protocol
+from typing import Protocol
 
 import numpy as np
 import numpy.typing as npt
@@ -17,7 +19,6 @@ from .kernels import (
     as_column_matrix,
     InteractionMode,
     normalize_interaction_mode,
-    same_haplotype_apply,
     validate_haplotype_count,
 )
 
@@ -102,6 +103,7 @@ class DiploidHaplotypeMap:
     haplotype_order: str = "adjacent_maternal_paternal"
 
     def __post_init__(self) -> None:
+        """Require positive sample size and adjacent haplotype pairs."""
         if self.n_individuals <= 0:
             raise ValueError("n_individuals must be positive")
         if self.haplotype_order != "adjacent_maternal_paternal":
@@ -173,6 +175,7 @@ class DiploidHaplotypeMap:
         )
 
     def __matmul__(self, values: npt.ArrayLike) -> npt.NDArray[np.number]:
+        """Sum each adjacent pair of haplotype rows."""
         return self.diploid_from_haploid(values)
 
 
@@ -189,12 +192,11 @@ class TransposedDiploidHaplotypeMap:
         return (two_n, n_individuals)
 
     def __matmul__(self, values: npt.ArrayLike) -> npt.NDArray[np.number]:
+        """Repeat each diploid row for both haplotypes."""
         return self.diploid_map.haploid_from_diploid(values)
 
 
 class _BaseKernel:
-    linear_arg: LinearOperator
-    diploid_map: DiploidHaplotypeMap
     shape: tuple[int, int]
     _trace_scale: float
     _diagonal_scale: npt.NDArray[np.float64] | None
@@ -282,12 +284,13 @@ class AdditiveHaplotypeKernel(_BaseKernel):
 
     def __init__(
         self,
-        linear_arg: LinearOperator,
+        linear_arg: LinearOperator | np.ndarray,
         diploid_map: DiploidHaplotypeMap,
         *,
         normalization: Normalization = True,
         center: bool = False,
     ) -> None:
+        """Optionally center variant columns before applying the dosage kernel."""
         self.linear_arg = aslinearoperator(linear_arg)
         self.diploid_map = diploid_map
         self.center = center
@@ -324,70 +327,149 @@ class AdditiveHaplotypeKernel(_BaseKernel):
         return self.diploid_map.diploid_from_haploid(haplotype_result)
 
     def _raw_diagonal(self) -> npt.NDArray[np.float64]:
-        haplotypes = self._materialize_haplotypes()
-        genotypes = self.diploid_map.diploid_from_haploid(haplotypes)
-        return np.einsum("ij,ij->i", genotypes, genotypes, optimize=True)
-
-    def _materialize_haplotypes(self) -> npt.NDArray[np.float64]:
-        dtype = np.dtype(self.linear_arg.dtype or np.float64)
-        identity = np.eye(self.linear_arg.shape[1], dtype=dtype)
-        haplotypes = np.asarray(self.linear_arg @ identity, dtype=dtype)
-        if self.center:
-            haplotypes = haplotypes - haplotypes.mean(axis=0, keepdims=True)
-        return haplotypes
+        diagonal = np.empty(self.shape[0], dtype=np.float64)
+        for columns, basis in _basis_batches(self.shape[0]):
+            dosage = self._haplotype_rmatmat(np.repeat(basis, 2, axis=0))
+            diagonal[columns] = np.einsum("ij,ij->j", dosage, dosage)
+        return diagonal
 
 
-class SameHaplotypeInteractionKernel(_BaseKernel):
-    """Same-haplotype cis-regulatory interaction kernel.
+def _basis_batches(size: int) -> Iterator[tuple[slice, np.ndarray]]:
+    """Seed at most 64 sample columns per graph traversal."""
+    for start in range(0, size, 64):
+        stop = min(start + 64, size)
+        basis = np.zeros((size, stop - start), dtype=np.float64)
+        np.fill_diagonal(basis[start:stop], 1)
+        yield slice(start, stop), basis
 
-    This operator computes $C\\Phi(H)\\Phi(H)^TC^Tv$ where $\\Phi(h)=h\\otimes h$
-    is applied to each physical haplotype row before diploid collapse. This is
-    intentionally not the genotype-level GxG kernel $\\Phi(CH)\\Phi(CH)^T$.
 
-    !!! info
+def _collapse(gram: np.ndarray) -> np.ndarray:
+    """Sum each 2-by-2 block to apply C @ gram @ C.T without building C."""
+    n = gram.shape[0] // 2
+    return gram.reshape(n, 2, n, 2).sum(axis=(1, 3))
 
-        The exact dense-window backend may materialize a local haplotype block
-        $H_b$, but it never materializes the pair-feature matrix $\\Phi(H_b)$.
+
+def _regional_matrices(
+    graph: LinearOperator,
+    mode: InteractionMode,
+    center: bool,
+    block: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Square haplotype similarities before combining the two copies per individual."""
+    m, p = graph.shape
+    self_pairs = None
+    if mode == InteractionMode.ORDERED_SELF and block is None:
+        # G[:, J] = H (H.T I[:, J]). Never seed a variant-sized identity.
+        gram = np.empty((m, m), dtype=np.float64)
+        for columns, basis in _basis_batches(m):
+            gram[:, columns] = graph.matmat(graph.rmatmat(basis))
+        gram = (gram + gram.T) * 0.5
+        if center:
+            # Double centering gives the Gram matrix of column-centered haplotypes.
+            means = gram.mean(axis=0)
+            gram -= means[:, None] + means[None, :] - means.mean()
+    else:
+        # Selected blocks and squared single-variant features need individual entries.
+        h = np.empty((m, p if block is None else len(block)), dtype=np.float64)
+        for rows, basis in _basis_batches(m):
+            variants = graph.rmatmat(basis)
+            h[rows] = variants.T if block is None else variants[block].T
+        if center:
+            h -= h.mean(axis=0)
+        gram = h @ h.T
+        if mode == InteractionMode.UNORDERED_OFFDIAG:
+            # Centered alleles do not satisfy h**2 == h.
+            np.square(h, out=h)
+            self_pairs = h @ h.T
+
+    additive = _collapse(gram)
+    np.square(gram, out=gram)
+    if self_pairs is not None:
+        gram -= self_pairs
+        gram *= 0.5
+    return additive, _collapse(gram)
+
+
+class _CachedKernel(_BaseKernel):
+    """Keep the raw matrix and apply the same normalization for every access path."""
+
+    def __init__(self, matrix: np.ndarray, normalization: Normalization) -> None:
+        self.matrix = matrix
+        self.shape = matrix.shape
+        self._trace_scale, self._diagonal_scale = self._normalization_vectors(normalization)
+
+    def to_dense(self) -> np.ndarray:
+        """Return the normalized kernel without multiplying by an identity matrix."""
+        result = self.matrix / self._trace_scale
+        if self._diagonal_scale is not None:
+            result *= self._diagonal_scale[:, None] * self._diagonal_scale[None, :]
+        return result
+
+    def _raw_diagonal(self) -> np.ndarray:
+        return self.matrix.diagonal()
+
+    def _raw_matmat(self, values: npt.ArrayLike) -> np.ndarray:
+        return self.matrix @ values
+
+
+def build_regional_kernels(
+    linear_arg: LinearOperator | np.ndarray,
+    *,
+    interaction_mode: InteractionMode | str = InteractionMode.ORDERED_SELF,
+    normalization: Normalization = True,
+    center: bool = False,
+) -> tuple[_CachedKernel, _CachedKernel]:
+    """Return additive and interaction kernels in diploid sample order.
+
+    The input has two adjacent rows per individual and one column per variant.
+    Centering applies to variant columns before interaction formation. By default
+    each diploid kernel is separately scaled to mean diagonal one.
     """
+    graph = aslinearoperator(linear_arg)
+    validate_haplotype_count(graph.shape[0])
+    additive, interaction = _regional_matrices(graph, normalize_interaction_mode(interaction_mode), center)
+    return _CachedKernel(additive, normalization), _CachedKernel(interaction, normalization)
+
+
+class SameHaplotypeInteractionKernel(_CachedKernel):
+    """Cache the exact diploid interaction matrix, summing independent blocks if supplied."""
 
     def __init__(
         self,
-        linear_arg: LinearOperator,
+        linear_arg: LinearOperator | np.ndarray,
         diploid_map: DiploidHaplotypeMap,
         *,
         variant_indices: object | None = None,
         blocks: object | None = None,
         interaction_mode: InteractionMode | str = InteractionMode.ORDERED_SELF,
-        backend: str = "dense_window",
         normalization: Normalization = True,
         center: bool = False,
     ) -> None:
-        if backend != "dense_window":
-            raise ValueError("only the dense_window backend is currently implemented")
+        """Use one variant selection or sum within-block interactions across blocks."""
+        graph = aslinearoperator(linear_arg)
+        if graph.shape[0] != 2 * diploid_map.n_individuals:
+            raise ValueError("linear_arg row count must equal 2 * diploid_map.n_individuals")
         if variant_indices is not None and blocks is not None:
             raise ValueError("variant_indices and blocks are mutually exclusive")
-        self.linear_arg = aslinearoperator(linear_arg)
-        self.diploid_map = diploid_map
-        self.interaction_mode = normalize_interaction_mode(interaction_mode)
-        self.backend = backend
-        self.center = center
-        self.shape = (diploid_map.n_individuals, diploid_map.n_individuals)
-        if self.linear_arg.shape[0] != 2 * diploid_map.n_individuals:
-            raise ValueError("linear_arg row count must equal 2 * diploid_map.n_individuals")
-        self.blocks = self._normalize_blocks(variant_indices=variant_indices, blocks=blocks)
-        self._haplotype_blocks: list[npt.NDArray[np.float64]] | None = None
-        self._trace_scale, self._diagonal_scale = self._normalization_vectors(normalization)
+        mode = normalize_interaction_mode(interaction_mode)
+        if variant_indices is None and blocks is None:
+            _, matrix = _regional_matrices(graph, mode, center)
+        else:
+            matrix = np.zeros((diploid_map.n_individuals, diploid_map.n_individuals))
+            for block in self._normalize_blocks(graph.shape[1], variant_indices=variant_indices, blocks=blocks):
+                matrix += _regional_matrices(graph, mode, center, block)[1]
+        if graph.dtype == np.float32 and not normalization:
+            matrix = matrix.astype(np.float32)
+        super().__init__(matrix, normalization)
 
+    @staticmethod
     def _normalize_blocks(
-        self,
+        p: int,
         *,
         variant_indices: object | None,
         blocks: object | None,
     ) -> list[npt.NDArray[np.int64]]:
-        p = self.linear_arg.shape[1]
         if blocks is None:
-            if variant_indices is None:
-                return [np.arange(p, dtype=np.int64)]
             blocks = [variant_indices]
         if not isinstance(blocks, Iterable):
             raise TypeError("blocks must be an iterable of one-dimensional variant index arrays")
@@ -403,50 +485,6 @@ class SameHaplotypeInteractionKernel(_BaseKernel):
             normalized.append(block_array)
         return normalized
 
-    def _materialize_block(self, block: npt.NDArray[np.int64]) -> npt.NDArray[np.float64]:
-        dtype = np.dtype(self.linear_arg.dtype or np.float64)
-        selector = np.zeros((self.linear_arg.shape[1], block.shape[0]), dtype=dtype)
-        selector[block, np.arange(block.shape[0])] = 1.0
-        haplotypes = np.asarray(self.linear_arg @ selector, dtype=dtype)
-        if self.center:
-            haplotypes = haplotypes - haplotypes.mean(axis=0, keepdims=True)
-        return haplotypes
-
-    def _materialized_blocks(self) -> list[npt.NDArray[np.float64]]:
-        if self._haplotype_blocks is None:
-            self._haplotype_blocks = [self._materialize_block(block) for block in self.blocks]
-        return self._haplotype_blocks
-
-    def _raw_matmat(self, values: npt.ArrayLike) -> npt.NDArray[np.number]:
-        matrix, _ = as_column_matrix(values, expected_rows=self.shape[1], name="kernel input")
-        haplotype_weights = np.asarray(
-            self.diploid_map.haploid_from_diploid(matrix),
-            dtype=np.result_type(matrix.dtype, np.float32),
-        )
-        haplotype_blocks = self._materialized_blocks()
-        result_dtype = np.result_type(haplotype_weights.dtype, *(haplotypes.dtype for haplotypes in haplotype_blocks))
-        haplotype_result = np.zeros_like(haplotype_weights, dtype=result_dtype)
-        for haplotypes in haplotype_blocks:
-            haplotype_result += same_haplotype_apply(
-                haplotypes,
-                haplotype_weights,
-                interaction_mode=self.interaction_mode,
-            )
-        return self.diploid_map.diploid_from_haploid(haplotype_result)
-
-    def _raw_diagonal(self) -> npt.NDArray[np.float64]:
-        diagonal = np.zeros(self.shape[0], dtype=np.float64)
-        for haplotypes in self._materialized_blocks():
-            haplotype_gram = haplotypes @ haplotypes.T
-            if self.interaction_mode is InteractionMode.ORDERED_SELF:
-                haplotype_kernel = haplotype_gram * haplotype_gram
-            else:
-                haplotype_kernel = 0.5 * (haplotype_gram * haplotype_gram - haplotype_gram)
-            for individual in range(self.diploid_map.n_individuals):
-                rows = slice(2 * individual, 2 * individual + 2)
-                diagonal[individual] += haplotype_kernel[rows, rows].sum()
-        return diagonal
-
 
 @dataclass(frozen=True)
 class VarianceComponentKernel:
@@ -460,6 +498,7 @@ class VarianceComponentKernel:
     interaction_kernel: KernelOperator
 
     def __post_init__(self) -> None:
+        """Require matching diploid dimensions for both components."""
         if self.additive_kernel.shape != self.interaction_kernel.shape:
             raise ValueError("additive and interaction kernels must have the same shape")
 

@@ -1,6 +1,6 @@
 # pattern: Functional Core
 
-"""Matrix-free same-haplotype cis-regulatory interaction kernels."""
+"""Same-haplotype interaction kernels and exact dense AI-REML."""
 
 from importlib.metadata import PackageNotFoundError, version
 
@@ -15,6 +15,7 @@ from .likelihood import (
 )
 from .operators import (
     AdditiveHaplotypeKernel as AdditiveHaplotypeKernel,
+    build_regional_kernels as build_regional_kernels,
     DiagonalNormalizer as DiagonalNormalizer,
     DiploidHaplotypeMap as DiploidHaplotypeMap,
     InteractionMode as InteractionMode,

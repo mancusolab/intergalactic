@@ -47,7 +47,6 @@ line-length = 120
 [tool.ruff.lint]
 select = ["E", "F", "I001"]
 fixable = ["I001", "F401"]
-ignore-init-module-imports = true
 
 [tool.ruff.lint.isort]
 known-first-party = ["intergalactic"]

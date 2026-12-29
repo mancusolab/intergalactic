@@ -1,6 +1,6 @@
 # intergalactic
 
-`intergalactic` implements matrix-free operators for the same-haplotype cis-regulatory interaction kernel.
+`intergalactic` implements exact regional kernels for the same-haplotype cis-regulatory interaction kernel.
 
 The package targets variance-component models over stacked phased haplotypes. If `H` contains adjacent maternal and paternal haplotype rows and `C` sums each pair back to one diploid individual, the interaction component is
 
@@ -18,13 +18,17 @@ because genotype-level GxG includes cross-haplotype maternal-by-paternal terms. 
 
 See [docs/covariance-model.md](docs/covariance-model.md) for the covariance model and operator identities.
 
+For GTEx-sized cohorts, the CLI calls `build_regional_kernels(linear_arg)` once after region and sample selection. The default mode constructs the haplotype GRM using batched LinearARG products, squares it elementwise before diploid pairing, and caches both diploid kernels. Their combined storage is 16 bytes per individual pair (4 MB for 500 individuals). The standalone additive operator remains available for graph-based products.
+
 The likelihood API evaluates and optimizes the marginal Gaussian model:
 
 ```text
 y ~ N(X beta, sigma_A^2 K_A + sigma_H^2 K_H + sigma_e^2 I)
 ```
 
-`gaussian_log_likelihood` profiles optional fixed effects by generalized least squares, so covariates enter as the mean term `X @ beta`. `optimize_variance_components` builds a covariance `LinearOperator` and uses only `matvec` calls. The quadratic form is computed with conjugate gradients, and the log determinant is estimated with Lanczos quadrature. The optimizer uses bounded trust-region AI updates from the analytic log-scale score and AI-REML average-information matrix. `logdet_probe_mode="basis"` is deterministic for small tests; stochastic probe modes are intended for larger cohorts.
+`gaussian_log_likelihood` evaluates the exact restricted Gaussian log likelihood by dense Cholesky factorization. Supply a full-rank fixed-effect design with fewer columns than samples. Include a constant column if the model needs an intercept. Omitting the design fits a zero-mean Gaussian model.
+
+`optimize_variance_components` fits the model by average-information REML with a bounded trust region. It reports convergence only when the projected score is small. The CLI writes `"method": "AI-REML"` and `"logdet_method": "cholesky"` in the JSON result and exits with status 1 on nonconvergence. Use a fresh output directory when rerunning the GTEx batch script because it skips existing files. The former stochastic and CG options have been removed.
 
 The targeted CLI wraps one regional LinearARG fit:
 

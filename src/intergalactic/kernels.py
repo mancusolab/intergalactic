@@ -1,5 +1,7 @@
 # pattern: Functional Core
 
+"""Validate interaction conventions and map arrays between haplotypes and individuals."""
+
 from __future__ import annotations
 
 from enum import StrEnum
@@ -60,7 +62,7 @@ def validate_haplotype_count(two_n: int) -> int:
 
 
 def as_column_matrix(values: npt.ArrayLike, *, expected_rows: int, name: str) -> tuple[npt.NDArray[np.floating], bool]:
-    """Convert a vector or column-major matrix input into a two-dimensional array.
+    """Treat a vector as one column and preserve the layout of matrix inputs.
 
     **Arguments:**
 
@@ -120,79 +122,3 @@ def adjacent_individual_from_haplotype(values: npt.ArrayLike, *, n_individuals: 
     matrix, was_vector = as_column_matrix(values, expected_rows=2 * n_individuals, name="haplotype values")
     collapsed = matrix.reshape(n_individuals, 2, matrix.shape[1]).sum(axis=1)
     return collapsed.ravel() if was_vector else collapsed
-
-
-def ordered_same_haplotype_apply(
-    haplotypes: npt.NDArray[np.floating],
-    haplotype_weights: npt.NDArray[np.floating],
-) -> npt.NDArray[np.floating]:
-    """Apply $\\Phi(H)\\Phi(H)^T$ without materializing $\\Phi(H)$.
-
-    **Arguments:**
-
-    - `haplotypes`: Materialized local haplotype block $H_b$ with shape `(2n, p_b)`.
-    - `haplotype_weights`: Haplotype-level weights with shape `(2n, k)`.
-
-    **Returns:**
-
-    - Haplotype-level products with shape `(2n, k)`.
-    """
-    result = np.empty_like(haplotype_weights, dtype=np.result_type(haplotypes.dtype, haplotype_weights.dtype))
-    for column_index in range(haplotype_weights.shape[1]):
-        weights = haplotype_weights[:, column_index]
-        # B = H.T @ diag(w) @ H, formed for one weight vector and local block.
-        co_carriage = haplotypes.T @ (haplotypes * weights[:, None])
-        result[:, column_index] = np.einsum("ij,jk,ik->i", haplotypes, co_carriage, haplotypes, optimize=True)
-    return result
-
-
-def offdiag_same_haplotype_apply(
-    haplotypes: npt.NDArray[np.floating],
-    haplotype_weights: npt.NDArray[np.floating],
-) -> npt.NDArray[np.floating]:
-    """Apply the unordered off-diagonal same-haplotype interaction kernel.
-
-    This computes $0.5[(HH^T)^2 - HH^T]w$ in feature space without materializing
-    either the kernel matrix or the pair-feature matrix.
-
-    **Arguments:**
-
-    - `haplotypes`: Materialized local haplotype block $H_b$ with shape `(2n, p_b)`.
-    - `haplotype_weights`: Haplotype-level weights with shape `(2n, k)`.
-
-    **Returns:**
-
-    - Haplotype-level products with shape `(2n, k)`.
-    """
-    result = np.empty_like(haplotype_weights, dtype=np.result_type(haplotypes.dtype, haplotype_weights.dtype))
-    for column_index in range(haplotype_weights.shape[1]):
-        weights = haplotype_weights[:, column_index]
-        co_carriage = haplotypes.T @ (haplotypes * weights[:, None])
-        ordered = np.einsum("ij,jk,ik->i", haplotypes, co_carriage, haplotypes, optimize=True)
-        self_pairs = haplotypes @ co_carriage.diagonal()
-        result[:, column_index] = 0.5 * (ordered - self_pairs)
-    return result
-
-
-def same_haplotype_apply(
-    haplotypes: npt.NDArray[np.floating],
-    haplotype_weights: npt.NDArray[np.floating],
-    *,
-    interaction_mode: InteractionMode | str,
-) -> npt.NDArray[np.floating]:
-    """Apply a same-haplotype interaction kernel for one materialized window.
-
-    **Arguments:**
-
-    - `haplotypes`: Materialized local haplotype block.
-    - `haplotype_weights`: Haplotype-level weights.
-    - `interaction_mode`: Ordered/self or unordered/off-diagonal interaction convention.
-
-    **Returns:**
-
-    - Haplotype-level products.
-    """
-    mode = normalize_interaction_mode(interaction_mode)
-    if mode is InteractionMode.ORDERED_SELF:
-        return ordered_same_haplotype_apply(haplotypes, haplotype_weights)
-    return offdiag_same_haplotype_apply(haplotypes, haplotype_weights)

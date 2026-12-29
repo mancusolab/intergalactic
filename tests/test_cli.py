@@ -44,8 +44,7 @@ class _FakeFit:
     rejected_steps: int
     trust_radius: float
     logdet_method: str
-    num_logdet_probes: int
-    lanczos_rank: int
+    projected_score_norm: float
 
 
 class _FakeLinearARG:
@@ -104,9 +103,8 @@ def test_cli_loads_phenotype_and_covariates_by_linear_arg_iids(tmp_path: Path, m
             accepted_steps=1,
             rejected_steps=0,
             trust_radius=1.0,
-            logdet_method="lanczos_basis",
-            num_logdet_probes=2,
-            lanczos_rank=2,
+            logdet_method="cholesky",
+            projected_score_norm=0.0,
         )
 
     monkeypatch.setattr(cli, "load_linear_arg_selection", fake_load_linear_arg)
@@ -131,8 +129,6 @@ def test_cli_loads_phenotype_and_covariates_by_linear_arg_iids(tmp_path: Path, m
             "--covariate-columns",
             "age",
             "pc1",
-            "--logdet-probe-mode",
-            "basis",
             "--output",
             str(output_path),
         ]
@@ -206,3 +202,58 @@ def test_linear_arg_loader_filters_root_bundle_by_region(tmp_path: Path, monkeyp
         "chromStart": [10],
         "chromEnd": [20],
     }
+
+
+def test_subset_keeps_haplotype_pairs_and_batched_transpose():
+    widths = []
+
+    class RecordingGraph(_DenseLinearArg):
+        def _rmatmat(self, X):
+            widths.append(X.shape[1])
+            return super()._rmatmat(X)
+
+    h = np.random.default_rng(17).integers(0, 2, size=(6, 9)).astype(float)
+    ids = ["a", "b", "c"]
+    graph = cli._linear_arg_for_samples(RecordingGraph(h, ids), ids, ["c", "a"])
+    additive, interaction = cli.build_regional_kernels(graph, normalization=False)
+    selected = h[[4, 5, 0, 1]]
+    gram = selected @ selected.T
+    pairing = np.array([[1, 1, 0, 0], [0, 0, 1, 1]])
+    np.testing.assert_allclose(additive.matmat(np.eye(2)), pairing @ gram @ pairing.T)
+    np.testing.assert_allclose(interaction.matmat(np.eye(2)), pairing @ (gram**2) @ pairing.T)
+    assert widths == [4]
+
+
+def test_cli_records_exact_reml_and_signals_nonconvergence(tmp_path, monkeypatch):
+    import json
+
+    ids = [f"s{i}" for i in range(8)]
+    h = np.random.default_rng(42).integers(0, 2, size=(16, 10)).astype(float)
+    selection = cli.LinearArgSelection(_DenseLinearArg(h, ids), None, None)
+    monkeypatch.setattr(cli, "load_linear_arg_selection", lambda *args, **kwargs: selection)
+    path = tmp_path / "y.tsv"
+    path.write_text("IID\ty\n" + "".join(f"{iid}\t{i - 3}\n" for i, iid in enumerate(ids)))
+    output = tmp_path / "fit.json"
+    args = ["fit", "test.h5", "--phenotype", str(path), "--phenotype-column", "y", "--output", str(output)]
+    assert cli.main([*args, "--maxiter", "1"]) == 1
+    assert not json.loads(output.read_text())["success"]
+    assert cli.main(args) == 0
+    payload = json.loads(output.read_text())
+    assert payload["method"] == "AI-REML"
+    assert payload["logdet_method"] == "cholesky"
+    assert payload["projected_score_norm"] <= 1e-5
+
+
+def test_region_loader_preserves_prefix_from_lazy_vcf_metadata(tmp_path, monkeypatch):
+    graph = _FakeLinearARG()
+    graph.variants = pl.LazyFrame({"CHROM": ["chr1"], "POS": [15]})
+
+    class Reader:
+        @staticmethod
+        def read(path, *, block, load_metadata):
+            return graph
+
+    monkeypatch.setattr(cli, "_import_linear_dag", lambda: (Reader, lambda path: None, None))
+    cli.load_linear_arg_selection(tmp_path / "root.h5", region="1:10-20")
+    assert graph.filtered_bed is not None
+    assert graph.filtered_bed["chrom"].to_list() == ["chr1"]
