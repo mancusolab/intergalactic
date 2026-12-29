@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import logging
+
+from dataclasses import dataclass, replace
 from itertools import product
 from typing import Protocol
 
@@ -226,18 +228,51 @@ class _Model:
         x = _validate_covariates(covariates, n_observations=n)
         if x.shape[1] >= n:
             raise ValueError("REML requires positive residual degrees of freedom")
-        if x.shape[1] and np.linalg.matrix_rank(x) != x.shape[1]:
+        scales = np.linalg.norm(x, axis=0)
+        if x.shape[1] and (np.any(scales == 0) or np.linalg.matrix_rank(x / scales) != x.shape[1]):
             raise ValueError("covariates must have full column rank")
         return cls(response, x, _dense_kernel(additive, n), _dense_kernel(interaction, n))
 
-    def evaluate(self, components: VarianceComponents) -> GaussianLogLikelihood:
-        """Factor the trial covariance and compute the restricted score and AI."""
-        variances = _validate_variance_components(components)
-        a, h, e = variances
-        n, p = self.x.shape
+    def restrict(self) -> tuple[_Model, float]:
+        """Eliminate the fixed effects once and return the REML determinant correction."""
+        p = self.x.shape[1]
+        if not p:
+            return self, 0.0
+        scales = np.linalg.norm(self.x, axis=0)
+        q, r = np.linalg.qr(self.x / scales, mode="complete")
+        basis = q[:, p:]
+        # log|X.T X| / 2 accounts for the orthonormal contrast convention.
+        correction = float(np.log(scales).sum() + np.log(np.abs(r.diagonal())).sum())
+
+        def project(kernel: np.ndarray) -> np.ndarray:
+            projected = basis.T @ kernel @ basis
+            return 0.5 * (projected + projected.T)
+
+        return _Model(
+            basis.T @ self.y, np.empty((basis.shape[1], 0)), project(self.additive), project(self.interaction)
+        ), correction
+
+    def _factor(self, components: VarianceComponents) -> np.ndarray:
+        """Factor the dense covariance in observation or contrast coordinates."""
+        a, h, e = _validate_variance_components(components)
+        n = self.y.size
         covariance = a * self.additive + h * self.interaction
         covariance.flat[:: n + 1] += e
-        factor = cholesky(covariance, lower=True)
+        return cholesky(covariance, lower=True)
+
+    def fixed_effects(self, components: VarianceComponents) -> np.ndarray:
+        """Recover GLS estimates once without recomputing scores or traces."""
+        factor = self._factor(components)
+        scales = np.linalg.norm(self.x, axis=0)
+        design = solve_triangular(factor, self.x / scales, lower=True)
+        response = solve_triangular(factor, self.y, lower=True)
+        return np.linalg.lstsq(design, response, rcond=None)[0] / scales
+
+    def evaluate(self, components: VarianceComponents) -> GaussianLogLikelihood:
+        """Compute the restricted score and AI from one covariance factor."""
+        n, p = self.x.shape
+        factor = self._factor(components)
+        variances = components.as_array()
         logdet = 2 * np.log(factor.diagonal()).sum()
 
         # Whiten once. QR avoids squaring the condition number of the design.
@@ -322,7 +357,7 @@ def _ai_step(score: np.ndarray, information: np.ndarray, low: np.ndarray, high: 
     return best
 
 
-def _projected_score_norm(values: np.ndarray, score: np.ndarray, lower: float, upper: float) -> float:
+def _projected_score_norm(values: np.ndarray, score: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> float:
     """Ignore only those ascent directions blocked by active variance bounds."""
     blocked = ((values <= lower) & (score < 0)) | ((values >= upper) & (score > 0))
     return float(np.max(np.abs(np.where(blocked, 0.0, score))))
@@ -365,6 +400,7 @@ def optimize_variance_components(
     max_trust_radius: float = 4.0,
     gradient_tol: float = 1e-5,
     step_tol: float = 1e-8,
+    logger: logging.Logger | None = None,
 ) -> VarianceComponentFit:
     """Fit exact AI-REML using a box trust region on the variance scale.
 
@@ -374,30 +410,79 @@ def optimize_variance_components(
     upper = _validate_controls(
         lower_bound, upper_bound, maxiter, initial_trust_radius, max_trust_radius, gradient_tol, step_tol
     )
-    model = _Model.prepare(y, covariates, additive, interaction)
-    residual = model.y - model.x @ np.linalg.lstsq(model.x, model.y, rcond=None)[0]
-    scale = max(float(residual @ residual / (model.y.size - model.x.shape[1])), lower_bound, np.finfo(float).eps)
+    original = _Model.prepare(y, covariates, additive, interaction)
+    model, correction = original.restrict()
+    fit = _fit_contrasts(
+        model,
+        initial=initial,
+        lower=np.full(3, lower_bound),
+        upper=np.full(3, upper),
+        maxiter=maxiter,
+        initial_trust_radius=initial_trust_radius,
+        max_trust_radius=max_trust_radius,
+        gradient_tol=gradient_tol,
+        step_tol=step_tol,
+        logger=logger,
+    )
+    if not original.x.shape[1]:
+        return fit
+    # Recover GLS coefficients once, at the final accepted covariance.
+    beta = original.fixed_effects(fit.variance_components)
+    return replace(
+        fit,
+        fixed_effects=beta,
+        log_likelihood=fit.log_likelihood - correction,
+        negative_log_likelihood=fit.negative_log_likelihood + correction,
+    )
+
+
+def _fit_contrasts(
+    model: _Model,
+    *,
+    initial: VarianceComponents | None,
+    lower: np.ndarray,
+    upper: np.ndarray,
+    maxiter: int,
+    initial_trust_radius: float = 1.0,
+    max_trust_radius: float = 4.0,
+    gradient_tol: float = 1e-5,
+    step_tol: float = 1e-8,
+    logger: logging.Logger | None = None,
+) -> VarianceComponentFit:
+    """Fit projected observations, allowing equal bounds to fix a null component."""
+    scale = max(float(model.y @ model.y / model.y.size), lower[-1], np.finfo(float).eps)
     start = np.full(3, scale / 3) if initial is None else _validate_variance_components(initial)
-    values = np.clip(start, lower_bound, upper)
+    values = np.clip(start, lower, upper)
+    if logger is not None:
+        logger.info("Evaluating initial likelihood on %d error contrasts", model.y.size)
     current = model.evaluate(VarianceComponents(*values))
     radius = initial_trust_radius
     accepted = rejected = 0
     message = "maximum iterations reached"
 
     # A fixed response scale keeps near-zero components free to move off a bound.
-    for _ in range(maxiter):
+    for iteration in range(1, maxiter + 1):
         score = current.score * scale
-        if _projected_score_norm(values, score, lower_bound, upper) <= gradient_tol:
+        if _projected_score_norm(values, score, lower, upper) <= gradient_tol:
             break
+        if logger is not None:
+            report = logger.info if iteration == 1 or iteration % 10 == 0 else logger.debug
+            report(
+                "Iteration %d: contrast log likelihood=%.9g, variances=%s, radius=%.3g",
+                iteration,
+                current.log_likelihood,
+                values,
+                radius,
+            )
         information = current.average_information * scale**2
-        low = (lower_bound - values) / scale
+        low = (lower - values) / scale
         high = (upper - values) / scale
         step = _ai_step(score, information, np.maximum(low, -radius), np.minimum(high, radius))
         # Snap active constraints exactly for the one-sided optimality test.
         trial = values + scale * step
-        trial[step == low] = lower_bound
-        trial[step == high] = upper
-        trial = np.clip(trial, lower_bound, upper)
+        trial[step == low] = lower[step == low]
+        trial[step == high] = upper[step == high]
+        trial = np.clip(trial, lower, upper)
         step = (trial - values) / scale
         length = np.max(np.abs(step))
         predicted = score @ step - 0.5 * step @ information @ step
@@ -422,7 +507,7 @@ def optimize_variance_components(
         elif ratio > 0.75 and length >= 0.8 * radius:
             radius = min(max_trust_radius, radius * 2)
 
-    norm = _projected_score_norm(values, current.score * scale, lower_bound, upper)
+    norm = _projected_score_norm(values, current.score * scale, lower, upper)
     success = norm <= gradient_tol
     return VarianceComponentFit(
         optimizer="ai_trust_region",

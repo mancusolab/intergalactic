@@ -122,3 +122,70 @@ def adjacent_individual_from_haplotype(values: npt.ArrayLike, *, n_individuals: 
     matrix, was_vector = as_column_matrix(values, expected_rows=2 * n_individuals, name="haplotype values")
     collapsed = matrix.reshape(n_individuals, 2, matrix.shape[1]).sum(axis=1)
     return collapsed.ravel() if was_vector else collapsed
+
+
+def ordered_same_haplotype_apply(
+    haplotypes: npt.NDArray[np.floating],
+    haplotype_weights: npt.NDArray[np.floating],
+) -> npt.NDArray[np.floating]:
+    """Apply $\\Phi(H)\\Phi(H)^T$ without materializing $\\Phi(H)$.
+
+    **Arguments:**
+
+    - `haplotypes`: Materialized local haplotype block $H_b$ with shape `(2n, p_b)`.
+    - `haplotype_weights`: Haplotype-level weights with shape `(2n, k)`.
+
+    **Returns:**
+
+    - Haplotype-level products with shape `(2n, k)`.
+    """
+    gram = haplotypes @ haplotypes.T
+    return np.square(gram) @ haplotype_weights
+
+
+def offdiag_same_haplotype_apply(
+    haplotypes: npt.NDArray[np.floating],
+    haplotype_weights: npt.NDArray[np.floating],
+) -> npt.NDArray[np.floating]:
+    """Apply the unordered off-diagonal same-haplotype interaction kernel.
+
+    This computes $0.5[(HH^T)^2 - H^{(2)}(H^{(2)})^T]w$, where
+    $H^{(2)}$ squares entries. The subtraction reduces to $HH^T$ for binary H.
+    No variant-square or pair-feature matrix is constructed.
+
+    **Arguments:**
+
+    - `haplotypes`: Materialized local haplotype block $H_b$ with shape `(2n, p_b)`.
+    - `haplotype_weights`: Haplotype-level weights with shape `(2n, k)`.
+
+    **Returns:**
+
+    - Haplotype-level products with shape `(2n, k)`.
+    """
+    gram = haplotypes @ haplotypes.T
+    squared = np.square(haplotypes)
+    return (0.5 * (np.square(gram) - squared @ squared.T)) @ haplotype_weights
+
+
+def same_haplotype_apply(
+    haplotypes: npt.NDArray[np.floating],
+    haplotype_weights: npt.NDArray[np.floating],
+    *,
+    interaction_mode: InteractionMode | str,
+) -> npt.NDArray[np.floating]:
+    """Apply a same-haplotype interaction kernel for one materialized window.
+
+    **Arguments:**
+
+    - `haplotypes`: Materialized local haplotype block.
+    - `haplotype_weights`: Haplotype-level weights.
+    - `interaction_mode`: Ordered/self or unordered/off-diagonal interaction convention.
+
+    **Returns:**
+
+    - Haplotype-level products.
+    """
+    mode = normalize_interaction_mode(interaction_mode)
+    if mode is InteractionMode.ORDERED_SELF:
+        return ordered_same_haplotype_apply(haplotypes, haplotype_weights)
+    return offdiag_same_haplotype_apply(haplotypes, haplotype_weights)
